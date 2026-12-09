@@ -2,6 +2,7 @@
 # Copyright 2024 Moduon Team (https://www.moduon.team)
 # License AGPL-3.0 or later (https://www.gnu.org/licenses/agpl).
 
+import logging
 from ast import literal_eval
 
 from lxml import etree
@@ -13,6 +14,8 @@ from odoo.exceptions import ValidationError
 from odoo.fields import Domain
 from odoo.tools import SQL
 from odoo.tools.misc import frozendict
+
+_logger = logging.getLogger(__name__)
 
 BASE_EXCEPTION_FIELDS = [
     "message_follower_ids",
@@ -114,6 +117,13 @@ class TierValidation(models.AbstractModel):
         "review_ids.status",
     )
     def _compute_can_review(self):
+        # ``_get_sequences_to_approve`` filters ``review_ids`` and then reads
+        # ``reviewer_ids`` on what is left. ``filtered`` returns a recordset
+        # whose prefetch set is narrowed to the records it kept, so that read
+        # is issued one document at a time -- one query per pending review,
+        # every time the systray recounts. Read the relation once, for the
+        # whole batch, before the loop narrows anything.
+        self.review_ids.mapped("reviewer_ids")
         for rec in self:
             rec.can_review = rec._get_sequences_to_approve(self.env.user)
 
@@ -161,8 +171,7 @@ class TierValidation(models.AbstractModel):
         if search_without_validation:
             # Search for records that have not yet been through a validation
             # process.
-            operator = "not in"
-            value = [False]
+            operator, value = "!=", False
             model_operator = "not in"
         reviews_query = self.env["tier.review"]._search(
             Domain("model", "=", self._name)
@@ -205,13 +214,13 @@ class TierValidation(models.AbstractModel):
         )
 
     def _get_validated_message(self):
-        msg = f"""<i class="oi" data-icon="thumb_up"></i> {
+        msg = f"""<i class="oi" data-icon="check"></i> {
             self.env._("Operation has been <b>validated</b>!")
         }"""
         return self.validation_status == "validated" and msg or ""
 
     def _get_rejected_message(self):
-        msg = f"""<i class="oi" data-icon="thumb_down"></i> {
+        msg = f"""<i class="oi" data-icon="close"></i> {
             self.env._("Operation has been <b>rejected</b>.")
         }"""
         return self.validation_status == "rejected" and msg or ""
@@ -310,6 +319,7 @@ class TierValidation(models.AbstractModel):
         return (
             self.env["tier.validation.exception"]
             .sudo()
+            .with_context(active_test=True)
             .search(domain)
             .mapped("field_ids.name")
         )
@@ -512,6 +522,10 @@ class TierValidation(models.AbstractModel):
     def _tier_validation_check_write_remove_reviews(self, vals):
         for rec in self:
             if rec._allow_to_remove_reviews(vals):
+                if rec.review_ids.filtered(
+                    lambda r: r.status in ("waiting", "pending")
+                ):
+                    rec._update_counter({"review_deleted": True})
                 rec.mapped("review_ids").unlink()
 
     def _allow_to_remove_reviews(self, values):
@@ -597,19 +611,33 @@ class TierValidation(models.AbstractModel):
                     lambda x: x.approve_sequence
                 )[0]
         if reviews_to_notify:
-            subscribe = "message_subscribe"
-            if hasattr(self, subscribe):
-                getattr(self, subscribe)(
-                    partner_ids=reviews_to_notify.mapped("reviewer_ids")
-                    .mapped("partner_id")
-                    .ids,
-                    subtype_ids=self.env.ref(
-                        self._get_accepted_notification_subtype()
-                    ).ids,
-                )
+            self._subscribe_reviewers(
+                reviews_to_notify.mapped("reviewer_ids").mapped("partner_id").ids,
+                self._get_accepted_notification_subtype(),
+            )
             for review in reviews_to_notify:
                 rec = self.env[review.model].browse(review.res_id)
                 rec._notify_accepted_reviews()
+
+    def _subscribe_reviewers(self, partner_ids, subtype_xmlid):
+        """Subscribe the partners to a tier validation subtype.
+
+        With ``subtype_ids``, ``message_subscribe`` replaces the subtypes of
+        the partners who already follow the record, which would unsubscribe
+        them from its discussion. Keep the subtypes they already follow.
+        """
+        if not hasattr(self, "message_subscribe"):
+            return
+        subtype = self.env.ref(subtype_xmlid)
+        for rec in self:
+            for partner_id in partner_ids:
+                follower = rec.message_follower_ids.filtered(
+                    lambda f, p=partner_id: f.partner_id.id == p
+                )
+                rec.message_subscribe(
+                    partner_ids=[partner_id],
+                    subtype_ids=(follower.subtype_ids | subtype).ids,
+                )
 
     def _get_requested_notification_subtype(self):
         return "base_tier_validation.mt_tier_validation_requested"
@@ -667,9 +695,19 @@ class TierValidation(models.AbstractModel):
         )
         if self.has_comment:
             user_reviews = reviews.filtered(
-                lambda r: r.status == "pending" and (self.env.user in r.reviewer_ids)
+                lambda r: (
+                    (
+                        r.status == "pending"
+                        or (r.approve_sequence_bypass and r.status != "approved")
+                    )
+                    and (self.env.user in r.reviewer_ids)
+                )
             )
-            return self._add_comment("validate", user_reviews)
+            action = self._add_comment("validate", user_reviews)
+            action["context"]["default_comment"] = (
+                user_reviews[:1].definition_id.comment_approve_default or ""
+            )
+            return action
         self._validate_tier(reviews)
         self._update_counter({"review_deleted": True})
 
@@ -744,16 +782,10 @@ class TierValidation(models.AbstractModel):
                     lambda x: x.approve_sequence
                 )[0]
         if reviews_to_notify:
-            subscribe = "message_subscribe"
-            if hasattr(self, subscribe):
-                getattr(self, subscribe)(
-                    partner_ids=reviews_to_notify.mapped("reviewer_ids")
-                    .mapped("partner_id")
-                    .ids,
-                    subtype_ids=self.env.ref(
-                        self._get_rejected_notification_subtype()
-                    ).ids,
-                )
+            self._subscribe_reviewers(
+                reviews_to_notify.mapped("reviewer_ids").mapped("partner_id").ids,
+                self._get_rejected_notification_subtype(),
+            )
             for review in reviews_to_notify:
                 rec = self.env[review.model].browse(review.res_id)
                 rec._notify_rejected_review()
@@ -764,8 +796,34 @@ class TierValidation(models.AbstractModel):
             self.env.user.name,
         )
 
-    def _notify_requested_review_body(self):
-        return self.env._("A review has been requested by %s.", self.env.user.name)
+    def _notify_requested_review_body(self, tier_reviews=None):
+        """Chatter body for a tier reaching ``pending``.
+
+        Sources the requester from the review's ``requested_by`` rather
+        than ``env.user`` -- on second-and-later tier promotions
+        ``env.user`` is the previous-tier *approver*, which is the wrong
+        person to attribute the request to.
+
+        Names the assignee(s) in the body so the recipient sees at a
+        glance that the message is meant for them (chatter notifications
+        do not render the "Notified to" pill, so the body has to carry
+        that information itself). Reuses ``tier.review.todo_by`` so the
+        wording is consistent with the Reviews table and handles every
+        review type out of the box -- individual user, group, or field.
+        """
+        if tier_reviews:
+            requester = tier_reviews[:1].requested_by or self.env.user
+            assignees = ", ".join(
+                filter(None, tier_reviews.mapped("todo_by"))
+            ) or self.env._("the assigned reviewer")
+            return self.env._(
+                "Review pending for %(assignees)s, requested by %(requester)s.",
+                assignees=assignees,
+                requester=requester.display_name,
+            )
+        return self.env._(
+            "A review has been requested by %s.", self.env.user.display_name
+        )
 
     def _notify_review_requested(self, tier_reviews):
         """method to notify when tier validation is created"""
@@ -780,11 +838,9 @@ class TierValidation(models.AbstractModel):
                 ).mapped("reviewer_ids")
                 # Subscribe reviewers and notify
                 if len(users_to_notify) > 0:
-                    getattr(rec, subscribe)(
-                        partner_ids=users_to_notify.mapped("partner_id").ids,
-                        subtype_ids=self.env.ref(
-                            self._get_requested_notification_subtype()
-                        ).ids,
+                    rec._subscribe_reviewers(
+                        users_to_notify.mapped("partner_id").ids,
+                        self._get_requested_notification_subtype(),
                     )
                     getattr(rec, post)(
                         subtype_xmlid=self._get_requested_notification_subtype(),
@@ -835,10 +891,60 @@ class TierValidation(models.AbstractModel):
         # ``notify_on_create`` definition is present), reviews would stay in
         # ``waiting`` indefinitely and no reviewer would be notified.
         created_trs._update_review_status()
-        if any(self.mapped("can_review")):
+        self._warn_reviewers_lacking_access(created_trs)
+        # Notify the reviewers, whether or not the requester is one of them.
+        if created_trs:
             self._update_counter({"review_created": True})
         self._notify_review_requested(created_trs)
         return created_trs
+
+    def _warn_reviewers_lacking_access(self, reviews):
+        """Post a chatter message + server warning if any of the reviewers
+        assigned to ``reviews`` cannot read the validated record.
+
+        Without this, a reviewer who cannot see the document makes the
+        workflow stall silently: the review exists, but the reviewer can't
+        open the document and so can't act on it. The chatter message makes
+        the misconfiguration visible to the requester.
+
+        Checked on the record itself, so record rules count as well as
+        access rights.
+        """
+        for rec in self:
+            rec_reviews = reviews.filtered(lambda r, rec=rec: r.res_id == rec.id)
+            no_access = rec_reviews.reviewer_ids.filtered(
+                lambda user, rec=rec: not rec._reviewer_can_read(user)
+            )
+            if not no_access:
+                continue
+            _logger.warning(
+                "Tier validation requested on %s(%s) but reviewer(s) %s "
+                "cannot read it; the workflow will stall until they get "
+                "access or are replaced.",
+                rec._name,
+                rec.id,
+                no_access.mapped("login"),
+            )
+            if hasattr(rec, "message_post"):
+                rec.sudo().message_post(
+                    body=self.env._(
+                        "Tier validation was requested but the following "
+                        "reviewer(s) may not be able to read this document "
+                        "and so cannot act on it: %(reviewers)s. The "
+                        "workflow will remain pending until they get "
+                        "access or are replaced.",
+                        reviewers=", ".join(no_access.mapped("display_name")),
+                    )
+                )
+
+    def _reviewer_can_read(self, user):
+        """Whether ``user`` can read this record, in any of their companies."""
+        self.ensure_one()
+        return (
+            self.with_context(allowed_company_ids=user.sudo().company_ids.ids)
+            .with_user(user)
+            .has_access("read")
+        )
 
     def _notify_restarted_review_body(self):
         return self.env._("The review has been reset by %s.", self.env.user.name)
@@ -871,29 +977,53 @@ class TierValidation(models.AbstractModel):
                         .mapped("partner_id")
                         .ids
                     )
-                can_review = rec.can_review
+                # Before the unlink, while the reviewers are still known; the
+                # notification itself is only sent at commit.
+                if to_update_counter:
+                    rec._update_counter({"review_deleted": True})
                 rec.mapped("review_ids").unlink()
-                if to_update_counter and can_review:
-                    self._update_counter({"review_deleted": True})
             if partners_to_notify_ids:
-                subscribe = "message_subscribe"
                 reviews_to_notify = rec.review_ids.filtered(
                     lambda r: r.definition_id.notify_on_restarted
                 )
-                if hasattr(self, subscribe):
-                    getattr(self, subscribe)(
-                        partner_ids=partners_to_notify_ids,
-                        subtype_ids=self.env.ref(
-                            self._get_restarted_notification_subtype()
-                        ).ids,
-                    )
+                rec._subscribe_reviewers(
+                    partners_to_notify_ids,
+                    self._get_restarted_notification_subtype(),
+                )
                 rec._notify_restarted_review()
 
     @api.model
     def _update_counter(self, review_counter):
         self.review_ids._update_review_status()
         channel = "base.tier.validation/updated"
-        self.env.user.partner_id._bus_send(channel, review_counter)
+        # Notify the reviewers whose pending count actually changes, not the
+        # acting user. Sending the delta to ``self.env.user`` made unrelated
+        # users' systray counters drift (even negative) whenever someone acted
+        # on a tier-validated record without being one of its reviewers. When
+        # the reviews are already gone (deletions), fall back to the acting
+        # user. The client recomputes the absolute count on receipt, so the
+        # exact audience only affects how promptly a reviewer sees the update.
+        partners = self.review_ids.mapped("reviewer_ids.partner_id")
+        if not partners:
+            partners = self.env.user.partner_id
+        # Send once per partner per transaction: approving a batch of documents
+        # must trigger one systray recount per reviewer, not one per document.
+        precommit = self.env.cr.precommit
+        pending = precommit.data.get("base_tier_validation.counter")
+        if pending is None:
+            pending = precommit.data["base_tier_validation.counter"] = {
+                "partner_ids": set(),
+                "message": {},
+            }
+
+            @precommit.add
+            def send_counter():
+                values = precommit.data.pop("base_tier_validation.counter")
+                for partner in self.env["res.partner"].browse(values["partner_ids"]):
+                    partner._bus_send(channel, values["message"])
+
+        pending["partner_ids"].update(partners.ids)
+        pending["message"].update(review_counter)
 
     def unlink(self):
         self.mapped("review_ids").unlink()
@@ -956,6 +1086,24 @@ class TierValidation(models.AbstractModel):
                 _merge_view_fields(all_models, new_models)
             excepted_fields = self._get_all_validation_exceptions()
             all_fields = self.fields_get(attributes=("readonly",))
+            # The readonly modifier added below relies on validation_status.
+            # That field node is brought in by the tier validation buttons
+            # snippet, inserted on _tier_validation_buttons_xpath (the label
+            # only refers to the field in its invisible modifiers): on views
+            # without such an insertion point (eg. the small partner form
+            # views), the field is missing from the view while the modifier is
+            # still added, and the client can not evaluate it.
+            if not doc.xpath(
+                "//field[@name='validation_status'][not(ancestor::field)]"
+            ):
+                new_node = etree.fromstring(
+                    '<div><field name="validation_status" invisible="1"/></div>'
+                )
+                new_arch, new_models = View.postprocess_and_fields(new_node, self._name)
+                new_node = etree.fromstring(new_arch)
+                for new_element in new_node:
+                    doc.append(new_element)
+                _merge_view_fields(all_models, new_models)
             for node in doc.xpath("//field[@name][not(ancestor::field)]"):
                 field_name = node.attrib.get("name")
                 if field_name in excepted_fields:
@@ -992,15 +1140,13 @@ class TierValidation(models.AbstractModel):
                 # notified -- mirroring ``_notify_review_requested``.
                 if not users_to_notify:
                     continue
-                rec.message_subscribe(
-                    partner_ids=users_to_notify.mapped("partner_id").ids,
-                    subtype_ids=self.env.ref(
-                        self._get_requested_notification_subtype()
-                    ).ids,
+                rec._subscribe_reviewers(
+                    users_to_notify.mapped("partner_id").ids,
+                    self._get_requested_notification_subtype(),
                 )
                 rec.message_post(
                     subtype_xmlid=self._get_requested_notification_subtype(),
-                    body=rec._notify_requested_review_body(),
+                    body=rec._notify_requested_review_body(tier_reviews),
                 )
 
 

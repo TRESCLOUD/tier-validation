@@ -2,16 +2,20 @@
 # Copyright (c) 2022 brain-tec AG (https://braintec.com)
 # License LGPL-3.0 or later (http://www.gnu.org/licenses/lgpl.html).
 
+import json
 from unittest import mock
 
+from freezegun import freeze_time
 from lxml import etree
 
-from odoo import Command
+from odoo import Command, fields
 from odoo.exceptions import AccessError, ValidationError
 from odoo.fields import Domain
 from odoo.tests import Form
 from odoo.tests.common import tagged
+from odoo.tools import mute_logger
 
+from ..models.res_users import Users as BaseUsers
 from ..models.tier_validation import BASE_EXCEPTION_FIELDS as BEF
 from ..models.tier_validation import TierValidation as TV
 from .common import CommonTierValidation
@@ -120,6 +124,30 @@ class TierTierValidation(CommonTierValidation):
         record.restart_validation()
         self.assertFalse(record.review_ids)
 
+    def test_validated_and_rejected_message_icons(self):
+        """`_get_validated_message` / `_get_rejected_message` render the
+        per-status banner HTML using the check / xmark icons consistent
+        with the rest of the module's iconography. Empty until the
+        record actually reaches that state."""
+        # Until a state is reached, the banner is empty.
+        self.assertFalse(self.test_record.validated_message)
+        self.assertFalse(self.test_record.rejected_message)
+        # Validate -> banner reflects the validated state.
+        reviews = self.test_record.with_user(self.test_user_2).request_validation()
+        self.assertTrue(reviews)
+        self.test_record.with_user(self.test_user_1).validate_tier()
+        self.assertEqual(self.test_record.validation_status, "validated")
+        self.assertIn('data-icon="check"', self.test_record.validated_message)
+        self.assertIn("validated", self.test_record.validated_message)
+        self.assertFalse(self.test_record.rejected_message)
+        # Restart + reject -> the rejected banner picks up its icon too.
+        self.test_record.restart_validation()
+        self.test_record.with_user(self.test_user_2).request_validation()
+        self.test_record.with_user(self.test_user_1).reject_tier()
+        self.assertEqual(self.test_record.validation_status, "rejected")
+        self.assertIn('data-icon="close"', self.test_record.rejected_message)
+        self.assertIn("rejected", self.test_record.rejected_message)
+
     def test_05_under_validation(self):
         """Write is forbidden in a record under validation."""
         self.assertFalse(self.test_record.review_ids)
@@ -128,6 +156,9 @@ class TierTierValidation(CommonTierValidation):
         record = self.test_record.with_user(self.test_user_1.id)
         with self.assertRaises(ValidationError):
             record.write({"test_field": 0.5})
+        # Cancelling is still allowed, and removes the pending reviews.
+        self.test_record.write({"state": "cancel"})
+        self.assertFalse(self.test_record.review_ids)
 
     def test_06_validation_process_open(self):
         """Operation forbidden while a validation process is open."""
@@ -194,17 +225,219 @@ class TierTierValidation(CommonTierValidation):
             1,
         )
 
-    def test_11_add_comment(self):
-        # Create new test record
-        test_record = self.test_model.create({"test_field": 2.5})
-        # Create tier definitions
+    def test_10_systray_counter_one_notification_per_reviewer(self):
+        """Validating several records in one transaction sends one bus
+        notification per reviewer, not one per record."""
+        # Two sequential tiers: user 1, then user 2.
+        records = self.test_model.create([{"test_field": 4.0}] * 3)
+        records.request_validation()
+        self.env.cr.precommit.run()
+        last_id = self.env["bus.bus"].search([], order="id desc", limit=1).id
+        for record in records.with_user(self.test_user_1):
+            record.validate_tier()
+        self.env.cr.precommit.run()
+        notifications = self.env["bus.bus"].search(
+            [
+                ("id", ">", last_id),
+                ("message", "like", "base.tier.validation/updated"),
+            ]
+        )
+        # The bus delivers a partner's notifications on the channels of its users.
+        self.assertEqual(
+            sorted(json.loads(n.channel)[1:] for n in notifications),
+            sorted(
+                ["res.users", user.id] for user in self.test_user_1 | self.test_user_2
+            ),
+        )
+
+    def test_systray_counter_late_pending_future_buckets(self):
+        """``review_user_count`` splits the user's reviews into three
+        buckets so the systray can mirror Odoo's activity menu:
+
+        - ``late_count`` -- pending reviews older than the configured
+          ``base_tier_validation.late_after_days`` threshold;
+        - ``pending_count`` -- pending reviews within the threshold;
+        - ``future_count`` -- waiting reviews (sequence-queued).
+
+        Also returns the matching record id lists so the systray click
+        opens exactly those records.
+        """
+        # Two sequenced definitions for the same model: tier 1 = user 1,
+        # tier 2 = user 1 again. Once tier 1 is pending, tier 2 stays in
+        # "waiting". A third tier for user 2 (highest sequence, so it comes
+        # first) applies to records above 5.0, so user 1 only has waiting
+        # reviews there: the future bucket.
+        for sequence in (10, 20):
+            self.tier_def_obj.create(
+                {
+                    "model_id": self.tester_model.id,
+                    "review_type": "individual",
+                    "reviewer_id": self.test_user_1.id,
+                    "definition_domain": "[('test_field', '>', 1.0)]",
+                    "sequence": sequence,
+                    "approve_sequence": True,
+                }
+            )
+        self.tier_def_obj.create(
+            {
+                "model_id": self.tester_model.id,
+                "review_type": "individual",
+                "reviewer_id": self.test_user_2.id,
+                "definition_domain": "[('test_field', '>', 5.0)]",
+                "sequence": 30,
+                "approve_sequence": True,
+            }
+        )
+        record = self.test_model.create({"test_field": 2.5})
+        record.with_user(self.test_user_2).request_validation()
+        future_record = self.test_model.create({"test_field": 7.0})
+        future_record.with_user(self.test_user_2).request_validation()
+        # The user has 1 pending and 1 waiting review on ``record``, which
+        # counts as one pending document and is left out of Future.
+        docs = self.test_user_1.with_user(self.test_user_1).review_user_count()
+        tester_doc = next(d for d in docs if d["model"] == "tier.validation.tester")
+        self.assertEqual(tester_doc["late_count"], 0)
+        self.assertEqual(tester_doc["pending_count"], 1)
+        self.assertEqual(tester_doc["future_count"], 1)
+        self.assertEqual(tester_doc["pending_ids"], [record.id])
+        self.assertEqual(tester_doc["future_ids"], [future_record.id])
+        # Push "now" past the late threshold (default 7 days) -- the
+        # still-pending review moves from `pending_count` into
+        # `late_count`. The waiting (future) review is unaffected.
+        later = fields.Datetime.add(fields.Datetime.now(), days=14)
+        with freeze_time(later):
+            docs = self.test_user_1.with_user(self.test_user_1).review_user_count()
+        tester_doc = next(d for d in docs if d["model"] == "tier.validation.tester")
+        self.assertEqual(tester_doc["late_count"], 1)
+        self.assertEqual(tester_doc["pending_count"], 0)
+        self.assertEqual(tester_doc["future_count"], 1)
+        self.assertEqual(tester_doc["late_ids"], [record.id])
+        self.assertEqual(tester_doc["future_ids"], [future_record.id])
+
+    def test_systray_counter_late_counts_from_pending(self):
+        """With Approve by sequence, a later tier is late only once it has
+        been pending for longer than the threshold, not from the request."""
+        first = self.tier_def_obj.create(
+            {
+                "model_id": self.tester_model.id,
+                "review_type": "individual",
+                "reviewer_id": self.test_user_2.id,
+                "definition_domain": "[('test_field', '>', 1.0)]",
+                "sequence": 20,
+                "approve_sequence": True,
+            }
+        )
         self.tier_def_obj.create(
             {
                 "model_id": self.tester_model.id,
                 "review_type": "individual",
                 "reviewer_id": self.test_user_1.id,
                 "definition_domain": "[('test_field', '>', 1.0)]",
+                "sequence": 10,
+                "approve_sequence": True,
+            }
+        )
+        record = self.test_model.create({"test_field": 2.5})
+        record.with_user(self.test_user_2).request_validation()
+        review_1 = record.review_ids.filtered(lambda r: r.definition_id == first)
+        review_2 = record.review_ids - review_1
+        self.assertEqual(review_1.status, "pending")
+        self.assertTrue(review_1.pending_date)
+        self.assertEqual(review_2.status, "waiting")
+        self.assertFalse(review_2.pending_date)
+        # The first tier takes 10 days: the second one only starts then.
+        validated_at = fields.Datetime.add(fields.Datetime.now(), days=10)
+        with freeze_time(validated_at):
+            record.with_user(self.test_user_2).validate_tier()
+            docs = self.test_user_1.with_user(self.test_user_1).review_user_count()
+        self.assertEqual(review_2.status, "pending")
+        self.assertEqual(review_2.pending_date, validated_at)
+        tester_doc = next(d for d in docs if d["model"] == "tier.validation.tester")
+        self.assertEqual(
+            (tester_doc["late_count"], tester_doc["pending_count"]), (0, 1)
+        )
+        # Eight days after it became pending, it is late.
+        with freeze_time(fields.Datetime.add(validated_at, days=8)):
+            docs = self.test_user_1.with_user(self.test_user_1).review_user_count()
+        tester_doc = next(d for d in docs if d["model"] == "tier.validation.tester")
+        self.assertEqual(
+            (tester_doc["late_count"], tester_doc["pending_count"]), (1, 0)
+        )
+
+    # get_int() logs a warning for the invalid values tested here.
+    @mute_logger("odoo.addons.base.models.ir_config_parameter")
+    def test_systray_counter_invalid_late_after_days(self):
+        """An invalid ``late_after_days`` falls back to the default instead
+        of breaking the systray, a negative one counts as 0."""
+        self.tier_def_obj.create(
+            {
+                "model_id": self.tester_model.id,
+                "review_type": "individual",
+                "reviewer_id": self.test_user_1.id,
+                "definition_domain": "[('test_field', '>', 1.0)]",
+            }
+        )
+        record = self.test_model.create({"test_field": 2.5})
+        record.with_user(self.test_user_2).request_validation()
+        param = self.env["ir.config_parameter"].sudo()
+        later = fields.Datetime.add(fields.Datetime.now(), days=3)
+        expected = {"abc": (0, 1), "7.5": (0, 1), "": (0, 1), "-1": (1, 0)}
+        for value, (late_count, pending_count) in expected.items():
+            param.set_str("base_tier_validation.late_after_days", value)
+            with freeze_time(later):
+                docs = self.test_user_1.with_user(self.test_user_1).review_user_count()
+            tester_doc = next(d for d in docs if d["model"] == "tier.validation.tester")
+            self.assertEqual(
+                (tester_doc["late_count"], tester_doc["pending_count"]),
+                (late_count, pending_count),
+                value,
+            )
+
+    def test_systray_counter_skips_when_no_acl(self):
+        """When the reviewer has no read access on the validated model,
+        ``review_user_count`` swallows the AccessError and drops the
+        model from the systray rather than crashing the dropdown."""
+        self.tier_def_obj.create(
+            {
+                "model_id": self.tester_model.id,
+                "review_type": "individual",
+                "reviewer_id": self.test_user_2.id,
+                "definition_domain": "[('test_field', '>', 1.0)]",
+            }
+        )
+        record = self.test_model.create({"test_field": 2.5})
+        record.with_user(self.test_user_1).request_validation()
+        # Restrict the model's ACL to admins; test_user_2 keeps the
+        # tier review but loses read access on the validated record.
+        self.env["ir.access"].search(
+            Domain("model_id", "=", self.tester_model.id)
+        ).write({"group_id": self.env.ref("base.group_system").id})
+        # The endpoint must not raise and must drop the inaccessible
+        # model from its output.
+        docs = self.test_user_2.with_user(self.test_user_2).review_user_count()
+        self.assertNotIn("tier.validation.tester", [d["model"] for d in docs])
+
+    def test_tier_review_dashboard_action_stub(self):
+        """The base module exposes ``tier_review_dashboard_action`` as an
+        optional hook for downstream dashboard modules. Without an
+        override it returns ``False`` so the systray omits its
+        "Show all reviews" footer link."""
+        # Call the base implementation itself: a dashboard module installed in
+        # the same database (e.g. base_tier_validation_board) overrides it.
+        self.assertFalse(BaseUsers.tier_review_dashboard_action(self.env["res.users"]))
+
+    def test_11_add_comment(self):
+        # Create new test record
+        test_record = self.test_model.create({"test_field": 2.5})
+        # Create tier definitions
+        tier_def = self.tier_def_obj.create(
+            {
+                "model_id": self.tester_model.id,
+                "review_type": "individual",
+                "reviewer_id": self.test_user_1.id,
+                "definition_domain": "[('test_field', '>', 1.0)]",
                 "has_comment": True,
+                "comment_approve_default": "Approved",
             }
         )
         # Request validation -- auto-promotes the single review to pending.
@@ -213,7 +446,19 @@ class TierTierValidation(CommonTierValidation):
         record = test_record.with_user(self.test_user_1.id)
         res = record.validate_tier()
         ctx = res.get("context")
+        # Default comment pre-filled from tier definition
+        self.assertEqual(ctx.get("default_comment"), "Approved")
         wizard = Form(self.env["comment.wizard"].with_context(**ctx))
+        self.assertEqual(wizard.comment, "Approved")
+
+        # Clear default approve comment
+        tier_def.write({"comment_approve_default": False})
+
+        res = record.validate_tier()
+        ctx = res.get("context")
+        self.assertEqual(ctx.get("default_comment"), "")
+        wizard = Form(self.env["comment.wizard"].with_context(**ctx))
+        self.assertEqual(wizard.comment, "")
         wizard.comment = "Test Comment"
         wiz = wizard.save()
         wiz.add_comment()
@@ -543,6 +788,47 @@ class TierTierValidation(CommonTierValidation):
         )
         self.assertEqual(record1.validation_status, "validated")
 
+    def _validate_with_comment(self, defs_vals):
+        for vals in defs_vals:
+            self.tier_def_obj.create(
+                dict(
+                    vals,
+                    model_id=self.tester_model.id,
+                    review_type="individual",
+                    reviewer_id=self.test_user_1.id,
+                    definition_domain="[('test_field', '>', 1.0)]",
+                    has_comment=True,
+                )
+            )
+        test_record = self.test_model.create({"test_field": 2.5})
+        test_record.with_user(self.test_user_2).request_validation()
+        record = test_record.with_user(self.test_user_1)
+        action = record.validate_tier()
+        self.env[action["res_model"]].with_user(self.test_user_1).with_context(
+            **action["context"]
+        ).create({"comment": "Looks good"}).add_comment()
+        return test_record
+
+    def test_12_approve_sequence_bypass_comment_once(self):
+        """One approval covering several tiers by bypass comments only the
+        last of them."""
+        bypass = {"approve_sequence": True, "approve_sequence_bypass": True}
+        test_record = self._validate_with_comment(
+            [dict(bypass, sequence=40), dict(bypass, sequence=30)]
+        )
+        reviews = test_record.review_ids
+        self.assertEqual(reviews.mapped("status"), ["approved", "approved"])
+        self.assertEqual(
+            reviews.sorted("sequence").mapped("comment"), [False, "Looks good"]
+        )
+
+    def test_12_validate_several_reviews_comment_all(self):
+        """Without bypass, every review validated at once gets the comment."""
+        test_record = self._validate_with_comment([{"sequence": 40}, {"sequence": 30}])
+        reviews = test_record.review_ids
+        self.assertEqual(reviews.mapped("status"), ["approved", "approved"])
+        self.assertEqual(reviews.mapped("comment"), ["Looks good", "Looks good"])
+
     def test_13_onchange_review_type(self):
         tier_def_id = self.tier_def_obj.create(
             {
@@ -635,7 +921,7 @@ class TierTierValidation(CommonTierValidation):
         )
 
     def test_16b_review_user_count_no_model_access(self):
-        """Reviewer without ir.model.access read on the validated model must
+        """Reviewer without ir.access read on the validated model must
         not crash the systray endpoint. Regression: the systray called
         Model.with_user(user).search(...) which raises AccessError when the
         user has no read access (e.g. tier definition on account.move for a
@@ -661,6 +947,303 @@ class TierTierValidation(CommonTierValidation):
         # The systray endpoint must swallow that error and return [].
         result = self.test_user_2.with_user(self.test_user_2).review_user_count()
         self.assertEqual(result, [])
+
+    def _revoke_tester_model_access(self):
+        """Make the tester model unreadable for non-admin users by
+        unlinking its ir.access permission (unlink clears the access cache)."""
+        self.env["ir.access"].search(
+            Domain("model_id", "=", self.tester_model.id)
+        ).unlink()
+
+    def test_definition_onchange_warns_when_reviewer_lacks_access(self):
+        """Setting an individual reviewer with no read access on the target
+        model returns a non-blocking onchange warning."""
+        # Revoke first so the per-record check_access cache for test_user_2
+        # never gets populated with a stale "allowed" result.
+        self._revoke_tester_model_access()
+        definition = self.tier_def_obj.new(
+            {
+                "model_id": self.tester_model.id,
+                "review_type": "individual",
+                "reviewer_id": self.test_user_2.id,
+            }
+        )
+        warning = definition._onchange_warn_reviewer_access()
+        self.assertIsNotNone(warning)
+        self.assertIn(self.test_user_2.display_name, warning["warning"]["message"])
+
+    def test_definition_onchange_warns_when_group_member_lacks_access(self):
+        """Group reviewer: if any member of the assigned group lacks read
+        access on the target model, the onchange warns and names them."""
+        # Put test_user_2 in a fresh group; revoke the public ACL.
+        group = self.env["res.groups"].create(
+            {"name": "Tier Reviewers", "user_ids": [Command.link(self.test_user_2.id)]}
+        )
+        self._revoke_tester_model_access()
+        definition = self.tier_def_obj.new(
+            {
+                "model_id": self.tester_model.id,
+                "review_type": "group",
+                "reviewer_group_id": group.id,
+            }
+        )
+        warning = definition._onchange_warn_reviewer_access()
+        self.assertIsNotNone(warning)
+        self.assertIn(self.test_user_2.display_name, warning["warning"]["message"])
+
+    def test_definition_onchange_skips_field_review_type(self):
+        """The 'field' review type cannot be checked ahead of time -- the
+        reviewer only resolves at validation time -- so the onchange
+        returns no warning even if the ACL would block."""
+        self._revoke_tester_model_access()
+        definition = self.tier_def_obj.new(
+            {
+                "model_id": self.tester_model.id,
+                "review_type": "field",
+            }
+        )
+        self.assertIsNone(definition._onchange_warn_reviewer_access())
+
+    def test_definition_onchange_returns_nothing_when_no_problem(self):
+        """The onchange must stay silent when there's nothing to warn
+        about. Covers the three early-return branches:
+
+        - no model selected yet (``model_id`` empty);
+        - no reviewer set yet on a model that has one;
+        - reviewer has model access (default ACL in place).
+        """
+        # No model -> early return on `if not (model_name and ...):`.
+        definition = self.tier_def_obj.new({"review_type": "individual"})
+        self.assertIsNone(definition._onchange_warn_reviewer_access())
+        # No reviewer -> early return on `if not users:`.
+        definition = self.tier_def_obj.new(
+            {
+                "model_id": self.tester_model.id,
+                "review_type": "individual",
+            }
+        )
+        self.assertIsNone(definition._onchange_warn_reviewer_access())
+        # Reviewer with access (default public ACL is in place) -> the
+        # access check finds nothing to flag and the onchange returns
+        # None at the `if not no_access:` exit.
+        definition = self.tier_def_obj.new(
+            {
+                "model_id": self.tester_model.id,
+                "review_type": "individual",
+                "reviewer_id": self.test_user_2.id,
+            }
+        )
+        self.assertIsNone(definition._onchange_warn_reviewer_access())
+
+    def test_reviewers_without_model_access_unknown_model(self):
+        """When the target model name doesn't resolve (e.g. a stale
+        reference after an uninstall), the helper returns an empty
+        res.users recordset without raising."""
+        result = self.tier_def_obj._reviewers_without_model_access(
+            "this.model.does.not.exist", self.test_user_2
+        )
+        self.assertFalse(result)
+        self.assertEqual(result._name, "res.users")
+
+    def test_16c_review_user_count_cost_flat_in_backlog(self):
+        """The systray recount must not get dearer as the backlog grows.
+
+        ``review_user_count`` used to put ``can_review`` in the *document*
+        domain, whose search method re-searches the reviewer's entire backlog
+        on that model and then evaluates the field in Python over all of it;
+        and every recompute of the stored ``tier.review.can_review`` browsed
+        its document one row at a time. Both made the endpoint cost a handful
+        of queries per pending review, paid by every reviewer on every
+        notification -- enough to occupy every HTTP worker on a batch approval.
+        """
+        self.tier_def_obj.create(
+            {
+                "model_id": self.tester_model.id,
+                "review_type": "individual",
+                "reviewer_id": self.test_user_1.id,
+                "definition_domain": "[('test_field', '=', 2.0)]",
+                "approve_sequence": True,
+                "notify_on_pending": False,
+                "sequence": 5,
+                "name": "Definition for test 16c - backlog",
+            }
+        )
+
+        def add_backlog(count):
+            for _i in range(count):
+                record = self.test_model.create({"test_field": 2.0})
+                record.with_user(self.test_user_2).request_validation()
+
+        def measure():
+            # A batch approval keeps moving review statuses, so the stored
+            # ``can_review`` is permanently dirty in production. Reproduce that,
+            # then drop the cache: marking the field to recompute must not go
+            # through a read of the reviews, or the cache it fills would hide
+            # exactly the queries this test is about.
+            self.env.flush_all()
+            self.env.add_to_compute(
+                self.env["tier.review"]._fields["can_review"],
+                self.test_user_1.review_ids,
+            )
+            self.env.invalidate_all(flush=False)
+            before = self.env.cr.sql_log_count
+            result = self.test_user_1.with_user(self.test_user_1).review_user_count()
+            return self.env.cr.sql_log_count - before, result
+
+        add_backlog(2)
+        small_queries, small = measure()
+        self.assertEqual(small[0]["pending_count"], 2)
+
+        add_backlog(20)
+        large_queries, large = measure()
+        self.assertEqual(large[0]["pending_count"], 22)
+
+        # Twenty more pending documents may not cost twenty more round trips.
+        # The tolerance is deliberately loose: the point is that the growth is
+        # bounded, not that the absolute query count never moves.
+        self.assertLessEqual(
+            large_queries,
+            small_queries + 3,
+            "review_user_count scales with the reviewer's backlog: "
+            f"{small_queries} queries for 2 pending documents, "
+            f"{large_queries} for 22.",
+        )
+
+    def test_16d_review_user_count_unstored_state_field(self):
+        """A state field that is not stored cannot be filtered in SQL, so
+        ``review_user_count`` drops cancelled documents in Python instead.
+        ``display_name`` (computed, never stored) stands in for such a state
+        field, with one document's name playing the cancel state."""
+        self.tier_def_obj.create(
+            {
+                "model_id": self.tester_model.id,
+                "review_type": "individual",
+                "reviewer_id": self.test_user_1.id,
+                "definition_domain": "[('test_field', '=', 2.0)]",
+                "name": "Definition for test 16d - unstored state",
+            }
+        )
+        kept, cancelled = self.test_model.create([{"test_field": 2.0}] * 2)
+        (kept | cancelled).with_user(self.test_user_2).request_validation()
+        with mock.patch.multiple(
+            type(self.test_model),
+            _state_field="display_name",
+            _cancel_state=cancelled.display_name,
+        ):
+            result = self.test_user_1.with_user(self.test_user_1).review_user_count()
+        counts = {r["model"]: r["pending_count"] for r in result}
+        self.assertEqual(counts[self.test_model._name], 1)
+
+    def test_16e_review_user_count_skips_orphan_reviews(self):
+        """Reviews can outlive tier validation on their model: the model may
+        have been uninstalled, or no longer inherit ``tier.validation``. The
+        systray count and the ``can_review`` prefetch must both skip them."""
+        country = self.env.ref("base.be")
+        orphan_model = "tier.validation.uninstalled"
+        # Non-sequential definition: pending orphans stay reviewable, so they
+        # reach review_user_count.
+        pending = self.env["tier.review"].create(
+            [
+                {
+                    "definition_id": self.definition_4.id,
+                    "status": "pending",
+                    "model": orphan_model,
+                    "res_id": 1,
+                },
+                {
+                    "definition_id": self.definition_4.id,
+                    "status": "pending",
+                    "model": "res.country",
+                    "res_id": country.id,
+                },
+            ]
+        )
+        self.assertTrue(all(pending.mapped("can_review")))
+        # Sequential definition: computing can_review prefetches the documents'
+        # reviews, which must not choke on a missing model, a model without
+        # tier validation, or a review without a document.
+        done = self.env["tier.review"].create(
+            [
+                {
+                    "definition_id": self.definition_5.id,
+                    "status": "approved",
+                    "model": orphan_model,
+                    "res_id": 1,
+                },
+                {
+                    "definition_id": self.definition_5.id,
+                    "status": "approved",
+                    "model": "res.country",
+                    "res_id": country.id,
+                },
+                {"definition_id": self.definition_5.id, "status": "approved"},
+            ]
+        )
+        self.assertFalse(any(done.mapped("can_review")))
+        # res.users.review_ids shares its table with tier.review.reviewer_ids
+        # but is not its inverse: drop the cached value so the count sees the
+        # reviews created above.
+        self.test_user_1.invalidate_recordset(["review_ids"])
+        self.assertTrue(pending <= self.test_user_1.review_ids)
+        result = self.test_user_1.with_user(self.test_user_1).review_user_count()
+        models = [r["model"] for r in result]
+        self.assertNotIn(orphan_model, models)
+        self.assertNotIn("res.country", models)
+
+    def test_16g_prefetch_only_open_sequential_reviews(self):
+        """Done reviews return early in ``_can_review_value``: loading their
+        document's reviews would be wasted."""
+        reviews = self.env["tier.review"].create(
+            [
+                {
+                    "definition_id": self.definition_5.id,
+                    "status": status,
+                    "model": self.test_record._name,
+                    "res_id": self.test_record.id,
+                }
+                for status in ("approved", "rejected", "pending", "waiting")
+            ]
+        )
+        TierReview = type(self.env["tier.review"])
+        with mock.patch.object(
+            TierReview,
+            "_prefetch_resource_reviews",
+            autospec=True,
+            side_effect=TierReview._prefetch_resource_reviews,
+        ) as prefetch:
+            reviews._compute_can_review()
+        prefetched = prefetch.call_args.args[0]
+        self.assertEqual(set(prefetched.mapped("status")), {"pending", "waiting"})
+
+    def test_16f_orphan_sequential_reviews_still_open(self):
+        """Open sequential reviews of a missing document model, or of a model
+        without tier validation, do not break the systray count: they cannot
+        be reviewed, and waiting ones are neither promoted nor notified."""
+        self.definition_5.notify_on_pending = True
+        country = self.env.ref("base.be")
+        reviews = self.env["tier.review"].create(
+            [
+                {
+                    "definition_id": self.definition_5.id,
+                    "status": status,
+                    "model": model,
+                    "res_id": res_id,
+                }
+                for status in ("waiting", "pending")
+                for model, res_id in (
+                    ("tier.validation.uninstalled", 1),
+                    ("res.country", country.id),
+                )
+            ]
+        )
+        self.assertFalse(any(reviews.mapped("can_review")))
+        self.test_user_1.invalidate_recordset(["review_ids"])
+        result = self.test_user_1.with_user(self.test_user_1).review_user_count()
+        models = [r["model"] for r in result]
+        self.assertNotIn("tier.validation.uninstalled", models)
+        self.assertNotIn("res.country", models)
+        waiting = reviews.filtered(lambda r: r.status == "waiting")
+        self.assertEqual(len(waiting), 2)
 
     def test_17_search_records_no_validation(self):
         """Search for records that have no validation process started"""
@@ -785,6 +1368,12 @@ class TierTierValidation(CommonTierValidation):
         # subscribed yet and must not have been notified.
         self.assertEqual(len(test_record.message_ids), 1)
         first_message = test_record.message_ids
+        # The body must name the assignee (so the recipient sees at a glance
+        # that the message is for them, since chatter does not render the
+        # "Notified to" pill for system notifications) and attribute the
+        # request to the original requester.
+        self.assertIn(review_first.todo_by, first_message.body)
+        self.assertIn(self.env.user.display_name, first_message.body)
         followers = test_record.message_follower_ids
         self.assertIn(self.test_user_1.partner_id, followers.mapped("partner_id"))
         self.assertNotIn(
@@ -813,6 +1402,81 @@ class TierTierValidation(CommonTierValidation):
             self.test_user_2.partner_id,
             new_messages.mapped("notified_partner_ids"),
             "Second-tier reviewer must be notified once promoted to pending.",
+        )
+        # Regression guard for the attribution bug: ``env.user`` at second-
+        # tier promotion time is the tier-1 approver (``test_user_1``), but
+        # the body must attribute the request to the original requester
+        # (the env user when ``request_validation`` was called). The body
+        # must also name the second-tier assignee.
+        second_body = new_messages[0].body
+        self.assertIn(review_second.todo_by, second_body)
+        self.assertIn(self.env.user.display_name, second_body)
+        self.assertNotIn(
+            self.test_user_1.display_name,
+            second_body,
+            "Second-tier message must not attribute the request to the "
+            "tier-1 approver -- that's the wrong person.",
+        )
+
+    def test_19c_no_premature_promotion_on_subset(self):
+        """Regression: ``_update_review_status`` run on a *subset* of a record's
+        reviews -- as ``review_user_count`` does per user, via
+        ``user.review_ids._update_review_status()`` -- must gate the sequence
+        over the *whole* record, not the subset. Otherwise a later-tier review
+        is promoted to ``pending`` before its predecessor is approved, which
+        both hides it from the reviewer's systray (``can_review`` is False while
+        the lower tier is still pending) and fires a ``notify_on_pending``
+        message authored by -- and so never delivered to -- that reviewer.
+        """
+        TierDefinition = self.env["tier.definition"]
+        test_record = self.test_model.create({"test_field": 2.5})
+        TierDefinition.create(
+            {
+                "model_id": self.tester_model.id,
+                "review_type": "individual",
+                "reviewer_id": self.test_user_1.id,
+                "definition_domain": "[('test_field', '=', 2.5)]",
+                "approve_sequence": True,
+                "notify_on_pending": True,
+                "sequence": 20,
+                "name": "First in sequence -- user 1",
+            }
+        )
+        TierDefinition.create(
+            {
+                "model_id": self.tester_model.id,
+                "review_type": "individual",
+                "reviewer_id": self.test_user_2.id,
+                "definition_domain": "[('test_field', '=', 2.5)]",
+                "approve_sequence": True,
+                "notify_on_pending": True,
+                "sequence": 10,
+                "name": "Second in sequence -- user 2",
+            }
+        )
+        reviews = test_record.request_validation()
+        review_second = reviews.filtered(lambda r: self.test_user_2 in r.reviewer_ids)
+        self.assertEqual(review_second.status, "waiting")
+        messages_before = test_record.message_ids
+
+        # Simulate the second-tier reviewer opening their systray: the promotion
+        # runs on *only* their own review -- the subset that excludes the
+        # first-tier predecessor.
+        review_second._update_review_status()
+        review_second.invalidate_recordset()
+
+        self.assertEqual(
+            review_second.status,
+            "waiting",
+            "A later-tier review must stay 'waiting' until its predecessor is "
+            "approved, even when _update_review_status runs on a subset that "
+            "excludes the predecessor.",
+        )
+        self.assertEqual(
+            test_record.message_ids,
+            messages_before,
+            "No notify_on_pending message must be posted from promoting a later "
+            "tier out of order.",
         )
 
     def test_19b_notify_review_available_no_op_when_no_users(self):
@@ -906,8 +1570,12 @@ class TierTierValidation(CommonTierValidation):
         review_1.invalidate_model()
         self.assertTrue(review_1.status == "pending")
         msg2 = test_record2.message_ids[0].body
-        request = test_record2._notify_requested_review_body()
+        # The promotion body now carries the assignee + the original
+        # requester (sourced from ``review.requested_by``, not env.user).
+        request = test_record2._notify_requested_review_body(review_1)
         self.assertIn(request, msg2)
+        self.assertIn(review_1.todo_by, msg2)
+        self.assertIn(review_1.requested_by.display_name, msg2)
 
     def test_21_notify_on_create(self):
         # notify on create
@@ -1574,6 +2242,73 @@ class TierTierValidation(CommonTierValidation):
             self.test_user_3_multi_company.partner_id, followers.mapped("partner_id")
         )
 
+    def test_reviewers_keep_followed_subtypes(self):
+        """Reviewers who already follow the record keep what they follow
+        (e.g. its discussion) when they are notified as reviewers."""
+        mt_comment = self.env.ref("mail.mt_comment")
+        mt_requested = self.env.ref("base_tier_validation.mt_tier_validation_requested")
+        mt_accepted = self.env.ref("base_tier_validation.mt_tier_validation_accepted")
+        self.tier_definition.write({"approve_sequence": True, "notify_on_create": True})
+        self.tier_def_obj.create(
+            {
+                "model_id": self.tester_model.id,
+                "review_type": "individual",
+                "reviewer_id": self.test_user_2.id,
+                "sequence": 20,
+                "approve_sequence": True,
+                "notify_on_accepted": True,
+            }
+        )
+        test_record = self.test_model.create({"test_field": 1.0})
+        partner_1 = self.test_user_1.partner_id
+        partner_2 = self.test_user_2.partner_id
+        test_record.message_subscribe(
+            partner_ids=(partner_1 | partner_2).ids, subtype_ids=mt_comment.ids
+        )
+
+        def followed_subtypes(partner):
+            return test_record.message_follower_ids.filtered(
+                lambda f: f.partner_id == partner
+            ).subtype_ids
+
+        test_record.request_validation()
+        self.assertEqual(followed_subtypes(partner_1), mt_comment | mt_requested)
+        test_record.with_user(self.test_user_1).validate_tier()
+        self.assertEqual(followed_subtypes(partner_2), mt_comment | mt_accepted)
+
+    def test_reviewers_not_subscribed_without_mail_thread(self):
+        """Without chatter, there is no one to subscribe: notifying the
+        next reviewer must not crash."""
+        self.definition_7.notify_on_accepted = True
+        record = self.test_record_2
+        record.request_validation()
+        record.with_user(self.test_user_1).validate_tier()
+        review_7 = record.review_ids.filtered(
+            lambda r: r.definition_id == self.definition_7
+        )
+        self.assertEqual(review_7.status, "pending")
+        self.assertFalse(hasattr(record, "message_follower_ids"))
+
+    def test_restart_validation_subscribes_reviewers_of_each_record(self):
+        """Restarting several records subscribes the reviewers of each
+        record to that record only."""
+        self.tier_definition.notify_on_restarted = True
+        self._create_tier_definition(
+            model_id=self.tester_model.id,
+            review_type="individual",
+            reviewer_id=self.test_user_2.id,
+            definition_domain="[('test_field', '=', 2.0)]",
+            notify_on_restarted=True,
+        )
+        record_1 = self.test_model.create({"test_field": 1.0})
+        record_2 = self.test_model.create({"test_field": 2.0})
+        (record_1 | record_2).request_validation()
+        (record_1 | record_2).restart_validation()
+        self.assertIn(self.test_user_1.partner_id, record_1.message_partner_ids)
+        self.assertNotIn(self.test_user_2.partner_id, record_1.message_partner_ids)
+        self.assertIn(self.test_user_2.partner_id, record_2.message_partner_ids)
+        self.assertNotIn(self.test_user_1.partner_id, record_2.message_partner_ids)
+
     def test_32_test_review_by_res_groups_field(self):
         """Test using field-based validation with groups"""
         selected_field = self.env["ir.model.fields"].search(
@@ -1661,6 +2396,25 @@ class TierTierValidation(CommonTierValidation):
         # Review_ids should not be copied when duplicating a user
         self.assertFalse(new_user.review_ids.ids)
 
+    def test_35_archived_exception_not_applied(self):
+        exception = self.env["tier.validation.exception"].create(
+            {
+                "model_id": self.tester_model.id,
+                "field_ids": [
+                    Command.set(
+                        self.tester_model.field_id.filtered(
+                            lambda f: f.name == "test_validation_field"
+                        ).ids
+                    )
+                ],
+            }
+        )
+        self.assertIn("test_validation_field", self.test_record._get_exception_fields())
+        exception.action_archive()
+        self.assertNotIn(
+            "test_validation_field", self.test_record._get_exception_fields()
+        )
+
 
 @tagged("at_install", "-post_install")
 class TierTierValidationView(CommonTierValidation):
@@ -1691,3 +2445,170 @@ class TierTierValidationView(CommonTierValidation):
         self.assertIn("need_validation", view["models"][model])
         self.assertIn("next_review", view["models"][model])
         self.assertIn("review_ids", view["models"][model])
+
+    def test_view_without_header_nor_sheet(self):
+        """The readonly domain added on every field of the form relies on
+        validation_status. That field is brought in by the tier validation
+        buttons, which are inserted on _tier_validation_buttons_xpath: on views
+        without such an insertion point (no header), the field has to be added
+        anyway, otherwise the client can not evaluate the domain (this is what
+        happens on base.view_partner_simple_form, opened by the mail composer).
+        """
+        view = self.env["ir.ui.view"].create(
+            {
+                "name": "tier.validation.tester2.simple.form",
+                "model": self.test_model_2._name,
+                "arch": "<form><field name='test_field'/></form>",
+            }
+        )
+        res = self.test_model_2.get_view(view_id=view.id, view_type="form")
+        arch = res["arch"]
+        if isinstance(arch, bytes):
+            arch = arch.decode()
+        self.assertIn("validation_status", res["models"][self.test_model_2._name])
+        self.assertIn('name="validation_status"', arch)
+        self.assertIn("validation_status not in", arch)
+
+    @mute_logger(
+        "odoo.addons.base_tier_validation.models.tier_validation",
+        "odoo.addons.base.models.ir_model",
+    )
+    def test_request_validation_warns_reviewer_without_access(self):
+        """When request_validation creates reviews for a reviewer who has
+        no read access on the validated model, a chatter message is posted
+        on the document so the requester can see why the workflow won't
+        progress."""
+        test_record = self.test_model.create({"test_field": 2.5})
+        self.tier_def_obj.create(
+            {
+                "model_id": self.tester_model.id,
+                "review_type": "individual",
+                "reviewer_id": self.test_user_2.id,
+                "definition_domain": "[('test_field', '>', 1.0)]",
+            }
+        )
+        # Restrict the tester model's read access to base.group_system so
+        # the requester (test_user_1, in group_system) keeps access while
+        # the reviewer (test_user_2, only base.group_user) loses it. This
+        # is the "assigned reviewer but no ACL" state the chatter warning
+        # exists to surface.
+        self.env["ir.access"].search(
+            Domain("model_id", "=", self.tester_model.id)
+        ).write({"group_id": self.env.ref("base.group_system").id})
+        messages_before = len(test_record.message_ids)
+        test_record.with_user(self.test_user_1).request_validation()
+        messages_after = test_record.message_ids
+        self.assertGreater(len(messages_after), messages_before)
+        # The newest message should name the user without access.
+        body = messages_after[0].body
+        self.assertIn(self.test_user_2.display_name, body)
+        self.assertIn("may not be able to read", body)
+
+    @mute_logger("odoo.addons.base_tier_validation.models.tier_validation")
+    def test_request_validation_warns_reviewer_hidden_by_record_rule(self):
+        """The reviewer can read the model, but a record rule hides this
+        document from them: the warning still names them."""
+        test_record = self.test_model.create({"test_field": 2.5})
+        self.tier_def_obj.create(
+            {
+                "model_id": self.tester_model.id,
+                "review_type": "individual",
+                "reviewer_id": self.test_user_2.id,
+                "definition_domain": "[('test_field', '>', 1.0)]",
+            }
+        )
+        # The domain of an ir.access permission limits the records it grants.
+        self.env["ir.access"].search(
+            Domain("model_id", "=", self.tester_model.id)
+        ).write({"domain": "[('test_field', '<', 1.0)]"})
+        self.env["ir.access"].create(
+            {
+                "name": "Admins see all tests",
+                "model_id": self.tester_model.id,
+                "group_id": self.env.ref("base.group_system").id,
+                "operation": "crud",
+            }
+        )
+        self.assertTrue(self.test_model.with_user(self.test_user_2).has_access("read"))
+        messages_before = test_record.message_ids
+        test_record.with_user(self.test_user_1).request_validation()
+        new_messages = test_record.message_ids - messages_before
+        bodies = " ".join(message.body or "" for message in new_messages)
+        self.assertIn("may not be able to read", bodies)
+        self.assertIn(self.test_user_2.display_name, bodies)
+
+    def test_request_validation_no_warning_when_reviewer_has_access(self):
+        """No spurious chatter message when reviewers have model access."""
+        test_record = self.test_model.create({"test_field": 2.5})
+        self.tier_def_obj.create(
+            {
+                "model_id": self.tester_model.id,
+                "review_type": "individual",
+                "reviewer_id": self.test_user_1.id,
+                "definition_domain": "[('test_field', '>', 1.0)]",
+            }
+        )
+        # Default public ACL is in place; test_user_1 can read the model.
+        messages_before = test_record.message_ids
+        test_record.with_user(self.test_user_2).request_validation()
+        new_messages = test_record.message_ids - messages_before
+        bodies = " ".join(message.body or "" for message in new_messages)
+        self.assertNotIn("may not be able to read", bodies)
+
+    def test_warn_reviewers_lacking_access_short_circuits(self):
+        """Direct exercise of the helper's defensive branches: no
+        reviewers and no access-issue early exits, without going through
+        the full ``request_validation`` flow."""
+        # No reviews -> empty for-loop, no chatter.
+        self.test_record._warn_reviewers_lacking_access(self.env["tier.review"])
+        # Real reviews but reviewer has access -> `if not no_access`
+        # exit, again no chatter.
+        self.tier_def_obj.create(
+            {
+                "model_id": self.tester_model.id,
+                "review_type": "individual",
+                "reviewer_id": self.test_user_1.id,
+                "definition_domain": "[('test_field', '>', 1.0)]",
+            }
+        )
+        record = self.test_model.create({"test_field": 2.5})
+        reviews = record.with_user(self.test_user_2).request_validation()
+        messages_before = record.message_ids
+        record._warn_reviewers_lacking_access(reviews)
+        new_messages = record.message_ids - messages_before
+        bodies = " ".join(msg.body or "" for msg in new_messages)
+        self.assertNotIn("may not be able to read", bodies)
+
+    @mute_logger(
+        "odoo.addons.base_tier_validation.models.tier_validation",
+        "odoo.addons.base.models.ir_model",
+    )
+    def test_request_validation_warning_without_mail_thread(self):
+        """Models without mail.thread can't accept ``message_post``. The
+        warning helper must still log the issue but skip the chatter
+        post without raising. Covers the ``hasattr(rec, "message_post")``
+        False branch."""
+        self.tier_def_obj.create(
+            {
+                "model_id": self.tester_model_2.id,
+                "review_type": "individual",
+                "reviewer_id": self.test_user_2.id,
+                "definition_domain": "[('test_field', '>', 1.0)]",
+            }
+        )
+        # Restrict the model's ACL so the reviewer (user_2) loses read
+        # access and triggers the warning branch.
+        self.env["ir.access"].search(
+            Domain("model_id", "=", self.tester_model_2.id)
+        ).write({"group_id": self.env.ref("base.group_system").id})
+        # Create a fresh record whose field actually matches the
+        # tier-definition domain (the shared fixture's test_field is 1.0
+        # which does not trigger the > 1.0 rule).
+        record = self.test_model_2.create({"test_field": 2.5})
+        # `tier.validation.tester2` does not inherit ``mail.thread``;
+        # the helper must not crash trying to post a chatter message
+        # on it.
+        reviews = record.with_user(self.test_user_1).request_validation()
+        self.assertTrue(reviews)
+        # Sanity: no chatter on a non-mail.thread model.
+        self.assertFalse(hasattr(record, "message_ids"))

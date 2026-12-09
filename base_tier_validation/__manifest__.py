@@ -16,7 +16,6 @@
     "data": [
         # Security
         "security/ir.access.csv",
-        "security/tier_validation_security.xml",
         # Data
         "data/cron_data.xml",
         "data/mail_data.xml",
@@ -32,7 +31,6 @@
     "assets": {
         "web.assets_backend": [
             "base_tier_validation/static/src/components/**/*",
-            "base_tier_validation/static/src/js/**/*",
         ],
         "web.assets_unit_tests": [
             "base_tier_validation/static/tests/**/*",
