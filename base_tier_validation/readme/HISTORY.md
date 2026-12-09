@@ -1,3 +1,12 @@
+## 19.0.1.5.0 (2026-11-06)
+
+### Features
+
+- Clearer tier definition form: who reviews and in what order at the top, a *Review* tab (reviewer permissions, what happens when reviewing, after review) and a *Notifications* tab, where the reminder reads *Remind every [ ] days*. The definition list hides archived definitions by default, shows reviewer avatars and has an optional *Reviewer field* column. The review lists show avatars and status badges, the definition action has an empty-state help, and the reviewer menu sits with the other notification menus in the systray.
+
+  Tier validation exceptions can be archived; archived exceptions no longer apply. Their form groups the write permissions and the groups they apply to. ([#23](https://github.com/OCA/tier-validation/issues/23))
+
+
 ## 19.0.1.0.4 (2026-05-13)
 
 UI improvement:
@@ -14,6 +23,20 @@ UI improvement:
   now reads from the long-standing ``to_validate_message`` Html
   field, which was previously defined on the model but never
   rendered.
+
+## 19.0.1.0.3 (2026-05-13)
+
+Improvements:
+
+- ``notify_on_pending`` chatter body now names the assignee(s) so the
+  recipient can tell at a glance that the message is for them. Reuses
+  ``tier.review.todo_by`` so every review type (individual user,
+  group, ``res.users`` / ``res.groups`` field) is handled uniformly.
+- ``notify_on_pending`` chatter body now attributes the request to
+  ``review.requested_by`` (the user who actually pressed *Request
+  Validation*) instead of ``env.user``. On second-and-later tier
+  promotions ``env.user`` is the previous-tier approver, which was the
+  wrong person to credit.
 
 ## 19.0.1.0.1 (2026-05-12)
 

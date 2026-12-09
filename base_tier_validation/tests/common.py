@@ -9,11 +9,7 @@ from odoo.addons.base.tests.common import BaseCommon
 
 
 class CommonTierValidation(BaseCommon):
-    # These tests create tier.definition/res.groups records and read
-    # ir.model.fields directly through the implicit test env (without
-    # with_user()), so the test user needs unrestricted access rather
-    # than BaseCommon's default of only base.group_user.
-    _test_user_groups = None
+    _test_user_groups = None  # FIXME list needed groups
 
     @classmethod
     def setUpClass(cls):
